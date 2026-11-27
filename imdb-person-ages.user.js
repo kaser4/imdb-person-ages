@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name          IMDb Person Ages
-// @description   Show age at birth date and credits. Title pages show how long ago, plus ages already saved in this browser.
+// @description   Show age at birth date and credits. Title pages show how long ago, plus ages already saved in this browser. Full cast pages load ages for the cast.
 // @namespace     http://www.stewarts.org.uk
-// @version       2.5
+// @version       2.8
 // @license       GPL-3.0-or-later
 // @match         https://*.imdb.com/name/*
 // @match         https://*.imdb.com/title/*
@@ -18,12 +18,23 @@
 // https://greasyfork.org/scripts/2798-imdbage
 // with IMDb Actor Age page behavior
 // https://greasyfork.org/scripts/388182-imdb-actor-age-imdbage
-// Both GPL-3.0-or-later. This script does not download extra pages.
+// Both GPL-3.0-or-later. Person pages and title pages do not download extra
+// pages. The full cast page asks IMDb for birth dates of that cast only.
 
 (function () {
   'use strict';
 
   var BIRTHS_KEY = 'imdb-age-births';
+  var GQL = 'https://caching.graphql.imdb.com/';
+  var CAST_GROUP = 'amzn1.imdb.concept.name_credit_group.7caf7d16-5db9-4f4f-8864-d4c6e711c686';
+  var NAMES_BIRTHS = [
+    'query ($ids: [ID!]!) {',
+    '  names(ids: $ids) { id birthDate { date } }',
+    '}'
+  ].join('\n');
+  var birthMiss = {};
+  var birthBusy = {};
+  var birthCooldown = 0;
   var MONTHS = {
     january: 0, february: 1, march: 2, april: 3, may: 4, june: 5,
     july: 6, august: 7, september: 8, october: 9, november: 10, december: 11
@@ -120,6 +131,7 @@
     s.textContent = [
       '.ageSpan{font-size:12px !important;line-height:16px !important;font-weight:700 !important;color:red !important;display:block !important;}',
       '.ageSpan.ageSpan-born{color:inherit !important;}',
+      '.ageSpan.ageSpan-credit{position:absolute !important;left:58% !important;top:50% !important;transform:translate(-50%,-50%) !important;margin:0 !important;white-space:nowrap !important;display:block !important;pointer-events:none !important;}',
       '.imdb-age-film{font-size:12px !important;line-height:normal !important;font-weight:700 !important;color:red !important;}'
     ].join('');
     (document.head || document.documentElement).appendChild(s);
@@ -183,9 +195,19 @@
     return null;
   }
 
+  function yearLabel(text) {
+    var raw = String(text || '');
+    var range = raw.match(/(\d{4})\s*[–-]\s*(\d{4})/);
+    if (range) return range[1] + '-' + range[2];
+    var open = raw.match(/(\d{4})\s*[–-]/);
+    if (open) return open[1];
+    var one = raw.match(/\b((?:19|20)\d{2})\b/);
+    return one ? one[1] : '';
+  }
+
   function filmYearText() {
-    var titleMatch = document.title.match(/\((?:[^()]*)?(\d{4}(?:\s*[–-]\s*\d{4})?)\s*\)/);
-    if (titleMatch && titleMatch[1]) return titleMatch[1];
+    var fromTitle = yearLabel(document.title);
+    if (fromTitle) return fromTitle;
     var list = filmMetaList();
     if (!list) return '';
     var release = list.querySelector('a[href*="/releaseinfo"]');
@@ -197,6 +219,138 @@
       if (fromItem) return fromItem[1];
     }
     return '';
+  }
+
+  function sessionId() {
+    var parts = document.cookie ? document.cookie.split('; ') : [];
+    for (var i = 0; i < parts.length; i++) {
+      if (parts[i].indexOf('session-id=') === 0) return decodeURIComponent(parts[i].slice(11));
+    }
+    return '';
+  }
+
+  function gql(query, variables) {
+    var headers = {
+      'content-type': 'application/json',
+      'x-imdb-client-name': 'imdb-web-next'
+    };
+    var sid = sessionId();
+    if (sid) headers['x-amzn-sessionid'] = sid;
+    return fetch(GQL, {
+      method: 'POST',
+      credentials: 'include',
+      headers: headers,
+      body: JSON.stringify({ query: query, variables: variables || {} })
+    }).then(function (res) {
+      return res.json();
+    });
+  }
+
+  function fullCastSection() {
+    var mark = document.getElementById(CAST_GROUP);
+    if (mark && mark.closest) {
+      var byId = mark.closest('section');
+      if (byId && byId.querySelector('[data-testid="name-credits-list-item"]')) return byId;
+    }
+    var heads = document.querySelectorAll('h3');
+    for (var i = 0; i < heads.length; i++) {
+      var text = heads[i].textContent.replace(/\s+/g, ' ').trim();
+      if (text !== 'Cast' && text !== 'Series Cast') continue;
+      var section = heads[i].closest && heads[i].closest('section');
+      if (section && section.querySelector('[data-testid="name-credits-list-item"]')) return section;
+    }
+    return null;
+  }
+
+  function nameIdFromHref(href) {
+    var match = String(href || '').match(/\/name\/(nm\d+)/);
+    return match ? match[1] : '';
+  }
+
+  function rowYearText(row, fallback) {
+    var found = yearLabel(row && row.textContent);
+    return found || fallback || '';
+  }
+
+  function paintCreditAges(section, yearText) {
+    var births = loadBirths();
+    var rows = section.querySelectorAll('[data-testid="name-credits-list-item"]');
+    for (var i = 0; i < rows.length; i++) {
+      if (rows[i].querySelector('.ageSpan')) continue;
+      var actor = rows[i].querySelector('a.name-credits--title-text-big') || rows[i].querySelector('a[href*="/name/nm"]');
+      var nm = actor && nameIdFromHref(actor.getAttribute('href') || actor.href);
+      var id = nm && actorKey(nm);
+      if (!id || !births[id]) continue;
+      var birth = parseShownDate(births[id]);
+      if (!birth) continue;
+      var note = makeAgeSpan(birth, rowYearText(rows[i], yearText));
+      if (!note) continue;
+      note.classList.add('ageSpan-credit');
+      var meta = actor.parentNode && actor.parentNode.nextElementSibling;
+      if (meta) {
+        if (getComputedStyle(meta).position === 'static') meta.style.position = 'relative';
+        meta.appendChild(note);
+      } else if (actor.parentNode) actor.after(note);
+    }
+  }
+
+  function fetchBirths(ids, section, yearText) {
+    var index = 0;
+    function next() {
+      if (index >= ids.length) return Promise.resolve();
+      var batch = ids.slice(index, index + 40);
+      index += batch.length;
+      return gql(NAMES_BIRTHS, { ids: batch }).then(function (json) {
+        var names = json && json.data && json.data.names;
+        if (!names) {
+          ids.forEach(function (nm) { birthBusy[actorKey(nm)] = false; });
+          birthCooldown = Date.now() + 20000;
+          return;
+        }
+        var found = {};
+        names.forEach(function (person) {
+          if (!person || !person.id) return;
+          found[actorKey(person.id)] = true;
+          var date = person.birthDate && person.birthDate.date;
+          if (date) saveBirth(person.id, date);
+          else birthMiss[actorKey(person.id)] = true;
+        });
+        batch.forEach(function (nm) {
+          birthBusy[actorKey(nm)] = false;
+          if (!found[actorKey(nm)]) birthMiss[actorKey(nm)] = true;
+        });
+        if (section) paintCreditAges(section, yearText);
+        return next();
+      }, function () {
+        ids.forEach(function (nm) { birthBusy[actorKey(nm)] = false; });
+        birthCooldown = Date.now() + 20000;
+      });
+    }
+    return next();
+  }
+
+  function showFullCreditsAges() {
+    if (!/\/fullcredits\/?$/.test(location.pathname)) return;
+    var yearText = filmYearText();
+    var section = fullCastSection();
+    if (!yearText || !section) return;
+    ensureStyle();
+    paintCreditAges(section, yearText);
+    if (Date.now() < birthCooldown) return;
+    var births = loadBirths();
+    var missing = [];
+    var seen = {};
+    var links = section.querySelectorAll('a.name-credits--title-text-big, a[href*="/name/nm"]');
+    for (var i = 0; i < links.length; i++) {
+      var nm = nameIdFromHref(links[i].getAttribute('href') || links[i].href);
+      var id = nm && actorKey(nm);
+      if (!id || seen[id] || births[id] || birthMiss[id] || birthBusy[id]) continue;
+      seen[id] = true;
+      missing.push(nm);
+      birthBusy[id] = true;
+    }
+    if (!missing.length) return;
+    fetchBirths(missing, section, yearText);
   }
 
   function showTitleAges() {
@@ -249,7 +403,10 @@
   function paint() {
     try {
       if (/\/name\/nm\d+/.test(location.pathname)) showPersonAges();
-      else if (/\/title\/tt\d+/.test(location.pathname)) showTitleAges();
+      else if (/\/title\/tt\d+/.test(location.pathname)) {
+        showTitleAges();
+        showFullCreditsAges();
+      }
     } catch (err) {
       console.error('IMDb Person Ages', err);
     }

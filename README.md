@@ -1,50 +1,66 @@
 # IMDb Person Ages
 
-سكربت متصفح يعرض العمر على صفحات الأشخاص والأعمال في IMDb، من دون تنزيل صفحات إضافية.
+A browser userscript that shows ages on IMDb person pages, title pages, and full cast pages.
 
-الإصدار الحالي: `2.5`  
-الترخيص: `GPL-3.0-or-later`  
-الملف: `imdb-person-ages.user.js`
+Current version: `2.8`  
+License: `GPL-3.0-or-later`  
+File: `imdb-person-ages.user.js`
 
-يجمع سلوك سكربتين مرخّصين بالرخصة نفسها:
+It combines two GPL-3.0-or-later scripts:
 
-- IMDBAge من Thomas Stewart: https://greasyfork.org/scripts/2798-imdbage
+- IMDBAge by Thomas Stewart: https://greasyfork.org/scripts/2798-imdbage
 - IMDb Actor Age: https://greasyfork.org/scripts/388182-imdb-actor-age-imdbage
 
-## ماذا يفعل
+## What it does
 
-يعمل على صفحات الأشخاص وصفحات الأعمال فقط:
+It runs on person pages and title pages:
 
 - `imdb.com/name/…`
 - `imdb.com/title/…`
 
-### صفحة الشخص
+### Person page
 
-- يقرأ تاريخ الميلاد الظاهر في الصفحة، أو من بيانات الصفحة.
-- يكتب العمر الحالي بجانب تاريخ الميلاد.
-- بجانب سنة كل عمل في القائمة يكتب عمر الشخص في تلك السنة. إذا كان العمل ممتداً بين سنتين يظهر العمر كنطاق.
-- يحفظ تاريخ الميلاد في هذا المتصفح حتى يُستخدم لاحقاً في صفحات الأعمال.
+- Reads the birth date shown on the page.
+- Writes the current age next to that date.
+- Next to each credit year, writes how old the person was in that year. A year span is shown as a range.
+- Saves the birth date in this browser for later title pages.
 
-### صفحة العمل
+### Title page
 
-- بجانب سنة العرض يكتب كم مضى عليها، مثل `12 y ago`. للعمل الممتد بين سنتين يظهر الطرفان.
-- في قائمة الممثلين يظهر عمر الممثل عند سنة العمل، لكن فقط إذا كان تاريخ ميلاده محفوظاً من زيارة سابقة لصفحته.
+- Next to the release year, writes how long ago it was.
+- In the top cast, writes each actor's age at the film year when that birth date is already saved in this browser.
 
-العمر يُحسب بالسنوات الكاملة. النص يظهر باللون الأحمر وبحجم صغير. العمر بجانب تاريخ الميلاد يرث لون النص الأصلي.
+Person pages and ordinary title pages do not download extra pages.
 
-## التخزين
+### Full cast page
 
-تواريخ الميلاد تُحفظ في `localStorage` تحت المفتاح:
+On `/title/…/fullcredits/`, the Cast section loads birth dates for that cast and shows each age in the empty space between the character name and the episode count.
 
-`imdb-age-births`
+- Movies and series both work.
+- A series title such as `2022–` is read even when the end year is missing.
+- When a row shows its own years, such as `2022-2024`, the age uses that row. Otherwise it uses the title year.
+- People with no birth date on IMDb stay unmarked.
+- Other crew sections are left unchanged.
 
-لا يطلب صفحات أخرى، ولا يرسل البيانات إلى خادم. إذا لم تُفتح صفحة الشخص في هذا المتصفح من قبل، لن يظهر عمره داخل صفحة العمل.
+Birth dates are saved in `localStorage` under `imdb-age-births`. Nothing is sent anywhere except the IMDb request used to read the cast birth dates.
 
-السكربت يعيد الرسم عند تغيّر الصفحة، والتنقل داخل الموقع، والعودة إلى التبويب.
+## What changed in 2.8
 
-## التثبيت
+The copy previously published here was `2.5`. It only decorated person pages and title pages from birth dates already saved in the browser. Full cast pages showed nothing.
 
-1. ثبّت Tampermonkey أو Violentmonkey.
-2. أنشئ سكربتاً جديداً.
-3. الصق محتوى `imdb-person-ages.user.js` واحفظ.
-4. افتح صفحة شخص على IMDb لرؤية العمر وحفظ تاريخ الميلاد، ثم افتح صفحة عمل لرؤية الأعمار المحفوظة.
+`2.8` adds the full cast behavior:
+
+- Ages are loaded for the Cast section, not only for people you already opened.
+- The same page works for a film and for a series.
+- Open-ended series years are recognized.
+- Each cast row can use its own year or year span.
+- The age sits in the open middle of the row, so it does not cover the actor name or the episode count.
+
+Person-page ages, credit ages, and the title-page "how long ago" line are unchanged.
+
+## Install
+
+1. Install Tampermonkey or Violentmonkey.
+2. Create a new script.
+3. Paste `imdb-person-ages.user.js` and save.
+4. Open an IMDb person page or a full cast page.
