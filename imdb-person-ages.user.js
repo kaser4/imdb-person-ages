@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name          IMDb Person Ages
-// @description   Show age at birth date and credits. Title pages show how long ago, plus ages already saved in this browser. Full cast pages load ages for the cast.
+// @description   Automatically show cast ages at release using saved birth dates. Fetch missing dates in batches and keep them in this browser.
 // @namespace     http://www.stewarts.org.uk
-// @version       2.8
+// @version       2.12
 // @license       GPL-3.0-or-later
 // @match         https://*.imdb.com/name/*
 // @match         https://*.imdb.com/title/*
@@ -18,8 +18,8 @@
 // https://greasyfork.org/scripts/2798-imdbage
 // with IMDb Actor Age page behavior
 // https://greasyfork.org/scripts/388182-imdb-actor-age-imdbage
-// Both GPL-3.0-or-later. Person pages and title pages do not download extra
-// pages. The full cast page asks IMDb for birth dates of that cast only.
+// Both GPL-3.0-or-later. Title pages request missing public birth dates directly
+// in batches. No person pages, background tabs, or frames are opened.
 
 (function () {
   'use strict';
@@ -32,9 +32,13 @@
     '  names(ids: $ids) { id birthDate { date } }',
     '}'
   ].join('\n');
-  var birthMiss = {};
-  var birthBusy = {};
-  var birthCooldown = 0;
+  var CHECKED_KEY = 'imdb-age-births-checked';
+  var pendingBirths = new Map();
+  var birthRequestChain = Promise.resolve();
+  var autoAttempted = new Set();
+  var autoPath = '';
+  var COLOR_KEY = 'imdb-age-badge-color';
+  var castLoading = false;
   var MONTHS = {
     january: 0, february: 1, march: 2, april: 3, may: 4, june: 5,
     july: 6, august: 7, september: 8, october: 9, november: 10, december: 11
@@ -67,19 +71,24 @@
     try { localStorage.setItem(BIRTHS_KEY, JSON.stringify(all)); } catch (err) {}
   }
 
+  function calendarDate(year, month, day) {
+    var value = new Date(0);
+    value.setFullYear(year, month, day);
+    value.setHours(0, 0, 0, 0);
+    return value.getFullYear() === year && value.getMonth() === month && value.getDate() === day ? value : null;
+  }
+
   function parseShownDate(text) {
-    var raw = String(text || '');
-    var iso = /^(\d{4})-(\d{2})-(\d{2})/.exec(raw);
-    if (iso) return new Date(Number(iso[1]), Number(iso[2]) - 1, Number(iso[3]));
+    var raw = String(text || '').trim();
+    var iso = /^(\d{4})-(\d{2})-(\d{2})(?:$|T)/.exec(raw);
+    if (iso) return calendarDate(Number(iso[1]), Number(iso[2]) - 1, Number(iso[3]));
     var monthFirst = /([A-Za-z]+)\s+(\d{1,2}),?\s+(\d{4})/.exec(raw);
     if (monthFirst && MONTHS[monthFirst[1].toLowerCase()] !== undefined) {
-      return new Date(Number(monthFirst[3]), MONTHS[monthFirst[1].toLowerCase()], Number(monthFirst[2]));
+      return calendarDate(Number(monthFirst[3]), MONTHS[monthFirst[1].toLowerCase()], Number(monthFirst[2]));
     }
     var dayFirst = /(\d{1,2})\s+([A-Za-z]+)\s+(\d{4})/.exec(raw);
-    if (dayFirst && MONTHS[dayFirst[2].toLowerCase()] !== undefined) {
-      return new Date(Number(dayFirst[3]), MONTHS[dayFirst[2].toLowerCase()], Number(dayFirst[1]));
-    }
-    return null;
+    return dayFirst && MONTHS[dayFirst[2].toLowerCase()] !== undefined ?
+      calendarDate(Number(dayFirst[3]), MONTHS[dayFirst[2].toLowerCase()], Number(dayFirst[1])) : null;
   }
 
   function readJsonDate(key) {
@@ -124,33 +133,88 @@
     return label;
   }
 
+  function preferredColor() {
+    try { return localStorage.getItem(COLOR_KEY) || ''; } catch (error) { return ''; }
+  }
+
+  function applyColor(color) {
+    if (/^#[a-f\d]{6}$/i.test(color)) document.documentElement.style.setProperty('--imdb-age-color', color);
+    else document.documentElement.style.removeProperty('--imdb-age-color');
+  }
+
   function ensureStyle() {
     if (document.getElementById('imdb-age-style')) return;
     var s = document.createElement('style');
     s.id = 'imdb-age-style';
     s.textContent = [
-      '.ageSpan{font-size:12px !important;line-height:16px !important;font-weight:700 !important;color:red !important;display:block !important;}',
-      '.ageSpan.ageSpan-born{color:inherit !important;}',
-      '.ageSpan.ageSpan-credit{position:absolute !important;left:58% !important;top:50% !important;transform:translate(-50%,-50%) !important;margin:0 !important;white-space:nowrap !important;display:block !important;pointer-events:none !important;}',
-      '.imdb-age-film{font-size:12px !important;line-height:normal !important;font-weight:700 !important;color:red !important;}'
+      '.ageSpan,.imdb-age-film{color:var(--imdb-age-color,#006f83)!important;border:1px solid currentColor;',
+      'border-radius:4px;padding:0 .35em;margin-inline-start:.4em;display:inline-block;font-size:.76em;',
+      'font-weight:600;line-height:1.35;vertical-align:baseline;white-space:nowrap}',
+      '.ageSpan{width:max-content!important;max-width:max-content!important;justify-self:start;align-self:flex-start;flex:0 0 auto}',
+      '@media(prefers-color-scheme:dark){.ageSpan,.imdb-age-film{color:var(--imdb-age-color,#75dce5)!important}}',
+      '.imdb-age-settings{font-size:.9rem;margin-block:.6rem}.imdb-age-settings button{margin-inline:.5em}'
     ].join('');
     (document.head || document.documentElement).appendChild(s);
+    applyColor(preferredColor());
   }
 
-  function makeAgeSpan(birth, years) {
-    var label;
-    if (years instanceof Date) {
-      label = String(fullYears(birth, years));
+  function makeAgeSpan(birth, release, death) {
+    var label, hint;
+    if (release instanceof Date) {
+      var age = fullYears(birth, release);
+      if (age < 0) return null;
+      label = (death ? 'Died aged ' : 'Age ') + age;
+      hint = death ? 'Age at death' : 'Age on ' + isoDate(release);
     } else {
-      var match = String(years).match(/(\d{4})(?:\u2013|-)?(\d{4})?/);
-      if (!match) return null;
-      label = String(fullYears(birth, new Date(Number(match[1]), 0, 1)));
-      if (match[2]) label += '-' + fullYears(birth, new Date(Number(match[2]), 0, 1));
+      var years = String(release).match(/(\d{4})(?:\s*[–-]\s*(\d{4}))?/);
+      if (!years) return null;
+      var start = calendarDate(Number(years[1]), 0, 1);
+      var end = calendarDate(Number(years[2] || years[1]), 11, 31);
+      var upper = fullYears(birth, end);
+      if (upper < 0) return null;
+      var lower = Math.max(0, fullYears(birth, start));
+      label = 'Age ' + lower + (lower === upper ? '' : '–' + upper);
+      hint = 'Estimated age at release. Only the release year or year range is available.';
     }
-    var node = document.createElement('div');
+    var node = document.createElement('span');
     node.className = 'ageSpan';
-    node.textContent = '(Age ' + label + ')';
+    node.textContent = label;
+    node.title = hint;
     return node;
+  }
+
+  function ensureControls() {
+    var heading = document.querySelector('h1');
+    if (!heading) return null;
+    var box = document.getElementById('imdb-age-settings');
+    if (box) return box;
+    box = document.createElement('div');
+    box.id = 'imdb-age-settings';
+    box.className = 'imdb-age-settings';
+    var details = document.createElement('details');
+    var summary = document.createElement('summary');
+    summary.textContent = 'IMDb Person Ages settings';
+    var label = document.createElement('label');
+    var color = document.createElement('input');
+    color.type = 'color';
+    color.value = preferredColor() || (matchMedia('(prefers-color-scheme:dark)').matches ? '#75dce5' : '#006f83');
+    color.oninput = function () {
+      applyColor(color.value);
+      try { localStorage.setItem(COLOR_KEY, color.value); } catch (error) {}
+    };
+    var reset = document.createElement('button');
+    reset.type = 'button';
+    reset.textContent = 'Reset color';
+    reset.onclick = function () {
+      try { localStorage.removeItem(COLOR_KEY); } catch (error) {}
+      applyColor('');
+      color.value = matchMedia('(prefers-color-scheme:dark)').matches ? '#75dce5' : '#006f83';
+    };
+    label.append('Age badge color ', color);
+    details.append(summary, label, reset);
+    box.appendChild(details);
+    heading.after(box);
+    return box;
   }
 
   function showPersonAges() {
@@ -167,9 +231,13 @@
     }
     if (!birth) return;
     saveBirth(id, isoDate(birth));
+    var deathField = document.querySelector("[data-testid='birth-and-death-deathdate']");
+    var death = readJsonDate('deathDate') || (deathField && parseShownDate(deathField.textContent));
     for (var i = 0; i < dates.length; i++) {
       if (dates[i].querySelector('.ageSpan')) continue;
-      var current = makeAgeSpan(birth, new Date());
+      if (deathField && !death) continue;
+      var current = makeAgeSpan(birth, death || new Date(), !!death);
+      if (current && !death) current.title = 'Current age';
       if (!current) continue;
       current.classList.add('ageSpan-born');
       dates[i].appendChild(current);
@@ -207,9 +275,8 @@
 
   function filmYearText() {
     var fromTitle = yearLabel(document.title);
-    if (fromTitle) return fromTitle;
     var list = filmMetaList();
-    if (!list) return '';
+    if (!list) return fromTitle;
     var release = list.querySelector('a[href*="/releaseinfo"]');
     var fromRelease = release && release.textContent.match(/(\d{4}(?:\s*[–-]\s*\d{4})?)/);
     if (fromRelease) return fromRelease[1];
@@ -218,31 +285,99 @@
       var fromItem = items[i].textContent.match(/^(\d{4}(?:\s*[–-]\s*\d{4})?)$/);
       if (fromItem) return fromItem[1];
     }
-    return '';
+    return fromTitle;
   }
 
-  function sessionId() {
-    var parts = document.cookie ? document.cookie.split('; ') : [];
-    for (var i = 0; i < parts.length; i++) {
-      if (parts[i].indexOf('session-id=') === 0) return decodeURIComponent(parts[i].slice(11));
-    }
-    return '';
+  function releaseDate(yearText) {
+    var date = readJsonDate('datePublished');
+    return date && (String(date.getFullYear()) === yearText || !yearText) ? date : null;
+  }
+
+  function loadChecked() {
+    try { return JSON.parse(localStorage.getItem(CHECKED_KEY) || '{}') || {}; }
+    catch (error) { return {}; }
   }
 
   function gql(query, variables) {
-    var headers = {
-      'content-type': 'application/json',
-      'x-imdb-client-name': 'imdb-web-next'
-    };
-    var sid = sessionId();
-    if (sid) headers['x-amzn-sessionid'] = sid;
+    var controller = new AbortController();
+    var timeout = setTimeout(function () { controller.abort(); }, 20000);
     return fetch(GQL, {
-      method: 'POST',
-      credentials: 'include',
-      headers: headers,
+      method: 'POST', credentials: 'omit', signal: controller.signal,
+      headers: { 'content-type': 'application/json', 'x-imdb-client-name': 'imdb-web-next' },
       body: JSON.stringify({ query: query, variables: variables || {} })
     }).then(function (res) {
+      if (!res.ok) throw new Error('IMDb returned HTTP ' + res.status);
       return res.json();
+    }).finally(function () { clearTimeout(timeout); });
+  }
+
+  function serializedBirthRequest(work) {
+    return birthRequestChain.catch(function () {}).then(function () {
+      // Coordinate tabs too; a second film rechecks the saved cache in the lock.
+      return navigator.locks ? navigator.locks.request('imdb-age-births', work) : work();
+    });
+  }
+
+  // One queue for all callers: no duplicate IDs or overlapping batches.
+  function requestBirths(ids) {
+    var births = loadBirths();
+    var checked = loadChecked();
+    var fresh = Array.from(new Set(ids)).filter(function (id) {
+      return !births[actorKey(id)] && !checked[actorKey(id)] && !pendingBirths.has(id);
+    });
+    for (var offset = 0; offset < fresh.length; offset += 40) {
+      (function (batch) {
+        var job = serializedBirthRequest(async function () {
+          // Recheck after queued requests or another tab may have saved dates.
+          var saved = loadBirths();
+          var done = loadChecked();
+          var missing = batch.filter(function (id) { return !saved[actorKey(id)] && !done[actorKey(id)]; });
+          if (!missing.length) return;
+          var json = await gql(NAMES_BIRTHS, { ids: missing });
+          var names = json && json.data && json.data.names;
+          if (!Array.isArray(names) || (json.errors && json.errors.length)) throw new Error('IMDb did not return birth dates.');
+          saved = loadBirths();
+          done = loadChecked();
+          names.forEach(function (person) {
+            if (!person || missing.indexOf(person.id) < 0) return;
+            var key = actorKey(person.id);
+            var raw = person.birthDate && person.birthDate.date;
+            var date = raw && parseShownDate(raw);
+            if (date) { saved[key] = isoDate(date); done[key] = true; }
+            else if (person.birthDate === null) done[key] = true;
+          });
+          // Save dates first: a failed write must never mark unsaved dates done.
+          localStorage.setItem(BIRTHS_KEY, JSON.stringify(saved));
+          localStorage.setItem(CHECKED_KEY, JSON.stringify(done));
+        });
+        birthRequestChain = job;
+        batch.forEach(function (id) { pendingBirths.set(id, job); });
+        job.then(clear, clear);
+        function clear() { batch.forEach(function (id) { if (pendingBirths.get(id) === job) pendingBirths.delete(id); }); }
+      })(fresh.slice(offset, offset + 40));
+    }
+    return Promise.all(ids.map(function (id) { return pendingBirths.get(id); }).filter(Boolean));
+  }
+
+  function autoLoadTitleBirths(rows) {
+    if (document.hidden || /\/fullcredits\/?$/.test(location.pathname)) return;
+    if (autoPath !== location.pathname) { autoPath = location.pathname; autoAttempted.clear(); }
+    var births = loadBirths();
+    var checked = loadChecked();
+    var missing = new Set();
+    rows.forEach(function (row) {
+      var actor = row.querySelector('[data-testid="title-cast-item__actor"]') || row.querySelector('a[href*="/name/nm"]');
+      var id = actor && nameIdFromHref(actor.getAttribute('href'));
+      if (id && !births[actorKey(id)] && !checked[actorKey(id)] && !autoAttempted.has(id)) missing.add(id);
+    });
+    if (!missing.size) return;
+    var ids = Array.from(missing);
+    ids.forEach(function (id) { autoAttempted.add(id); });
+    var path = location.pathname;
+    requestBirths(ids).then(function () {
+      if (location.pathname === path) queuePaint();
+    }, function (error) {
+      console.warn('IMDb Person Ages: could not load cast birth dates.', error.message);
     });
   }
 
@@ -283,50 +418,27 @@
       if (!id || !births[id]) continue;
       var birth = parseShownDate(births[id]);
       if (!birth) continue;
-      var note = makeAgeSpan(birth, rowYearText(rows[i], yearText));
+      var rowYear = rowYearText(rows[i], yearText);
+      var date = releaseDate(yearText);
+      var note = makeAgeSpan(birth, rowYear === yearText && date ? date : rowYear);
       if (!note) continue;
-      note.classList.add('ageSpan-credit');
-      var meta = actor.parentNode && actor.parentNode.nextElementSibling;
-      if (meta) {
-        if (getComputedStyle(meta).position === 'static') meta.style.position = 'relative';
-        meta.appendChild(note);
-      } else if (actor.parentNode) actor.after(note);
+      actor.after(note);
     }
   }
 
-  function fetchBirths(ids, section, yearText) {
-    var index = 0;
-    function next() {
-      if (index >= ids.length) return Promise.resolve();
-      var batch = ids.slice(index, index + 40);
-      index += batch.length;
-      return gql(NAMES_BIRTHS, { ids: batch }).then(function (json) {
-        var names = json && json.data && json.data.names;
-        if (!names) {
-          ids.forEach(function (nm) { birthBusy[actorKey(nm)] = false; });
-          birthCooldown = Date.now() + 20000;
-          return;
-        }
-        var found = {};
-        names.forEach(function (person) {
-          if (!person || !person.id) return;
-          found[actorKey(person.id)] = true;
-          var date = person.birthDate && person.birthDate.date;
-          if (date) saveBirth(person.id, date);
-          else birthMiss[actorKey(person.id)] = true;
-        });
-        batch.forEach(function (nm) {
-          birthBusy[actorKey(nm)] = false;
-          if (!found[actorKey(nm)]) birthMiss[actorKey(nm)] = true;
-        });
-        if (section) paintCreditAges(section, yearText);
-        return next();
-      }, function () {
-        ids.forEach(function (nm) { birthBusy[actorKey(nm)] = false; });
-        birthCooldown = Date.now() + 20000;
-      });
+  async function fetchBirths(ids, section, yearText, status) {
+    var loaded = loadBirths();
+    var pagePath = location.pathname;
+    try {
+      status.textContent = 'Loading missing cast birth dates…';
+      await requestBirths(ids);
+      if (section.isConnected && location.pathname === pagePath) paintCreditAges(section, yearText);
+      var after = loadBirths();
+      var count = ids.filter(function (id) { return !loaded[actorKey(id)] && after[actorKey(id)]; }).length;
+      return 'Loaded ' + count + ' of ' + ids.length + ' birth dates.';
+    } catch (error) {
+      return 'Could not finish loading ages. ' + error.message;
     }
-    return next();
   }
 
   function showFullCreditsAges() {
@@ -334,23 +446,36 @@
     var yearText = filmYearText();
     var section = fullCastSection();
     if (!yearText || !section) return;
-    ensureStyle();
     paintCreditAges(section, yearText);
-    if (Date.now() < birthCooldown) return;
-    var births = loadBirths();
-    var missing = [];
-    var seen = {};
-    var links = section.querySelectorAll('a.name-credits--title-text-big, a[href*="/name/nm"]');
-    for (var i = 0; i < links.length; i++) {
-      var nm = nameIdFromHref(links[i].getAttribute('href') || links[i].href);
-      var id = nm && actorKey(nm);
-      if (!id || seen[id] || births[id] || birthMiss[id] || birthBusy[id]) continue;
-      seen[id] = true;
-      missing.push(nm);
-      birthBusy[id] = true;
-    }
-    if (!missing.length) return;
-    fetchBirths(missing, section, yearText);
+    var controls = ensureControls();
+    if (!controls || controls.querySelector('[data-age-load]')) return;
+    var button = document.createElement('button');
+    button.type = 'button';
+    button.dataset.ageLoad = 'true';
+    button.textContent = 'Load cast ages';
+    var status = document.createElement('span');
+    status.setAttribute('role', 'status');
+    button.onclick = async function () {
+      if (castLoading) return;
+      var currentSection = fullCastSection();
+      var currentYear = filmYearText();
+      if (!currentSection || !currentYear) return;
+      var births = loadBirths();
+      var missing = new Set();
+      currentSection.querySelectorAll('a.name-credits--title-text-big, a[href*="/name/nm"]').forEach(function (link) {
+        var id = nameIdFromHref(link.getAttribute('href') || link.href);
+        if (id && !births[actorKey(id)]) missing.add(id);
+      });
+      if (!missing.size) {
+        status.textContent = 'No missing cast ages for the visible credits.';
+        return;
+      }
+      castLoading = true;
+      button.disabled = true;
+      try { status.textContent = await fetchBirths(Array.from(missing), currentSection, currentYear, status); }
+      finally { castLoading = false; button.disabled = false; }
+    };
+    controls.append(button, status);
   }
 
   function showTitleAges() {
@@ -379,9 +504,10 @@
       }
     }
     if (!yearText) return;
-    var births = loadBirths();
-    if (!Object.keys(births).length) return;
+    var released = releaseDate(yearText) || yearText;
     var rows = document.querySelectorAll("[data-testid='title-cast-item'], .cast_list tr.odd, .cast_list tr.even");
+    autoLoadTitleBirths(rows);
+    var births = loadBirths();
     for (var i = 0; i < rows.length; i++) {
       if (rows[i].querySelector('.ageSpan')) continue;
       var actor = rows[i].querySelector("[data-testid='title-cast-item__actor']") || rows[i].querySelector('a[href*="/name/nm"]');
@@ -390,7 +516,7 @@
       if (!id || !births[id]) continue;
       var birth = parseShownDate(births[id]);
       if (!birth) continue;
-      var note = makeAgeSpan(birth, yearText);
+      var note = makeAgeSpan(birth, released);
       if (!note) continue;
       if (actor && actor.parentNode) actor.after(note);
       else {
@@ -400,8 +526,28 @@
     }
   }
 
+  function imdbControlsReady() {
+    // window.load does not mean IMDb's React components have hydrated.
+    // Leave their child lists untouched until their loading controls settle.
+    var controls = document.querySelectorAll(
+      '[data-testid="add-to-favorite-people-btn"], [data-testid="add-to-watchlist-btn"], ' +
+      '[data-testid^="favorite-people-cta-"], .ipc-watchlist-ribbon'
+    );
+    for (var i = 0; i < controls.length; i++) {
+      var label = (controls[i].getAttribute('aria-label') || controls[i].textContent || '').trim();
+      if (/^loading(?:\b|$)/i.test(label) || controls[i].getAttribute('aria-busy') === 'true') return false;
+    }
+    return true;
+  }
+
   function paint() {
+    if (!imdbControlsReady()) {
+      queuePaint();
+      return;
+    }
     try {
+      ensureStyle();
+      ensureControls();
       if (/\/name\/nm\d+/.test(location.pathname)) showPersonAges();
       else if (/\/title\/tt\d+/.test(location.pathname)) {
         showTitleAges();
@@ -412,43 +558,69 @@
     }
   }
 
+  // A task (rather than a microtask) lets IMDb finish its own rendering.
+  // Do not react to our badges or unrelated loading/video controls.
   var paintQueued = false;
-  function queuePaint() {
-    if (paintQueued) return;
-    paintQueued = true;
-    Promise.resolve().then(function () {
-      paintQueued = false;
-      paint();
+  var pageReady = document.readyState === 'complete';
+  var relevantSelector = [
+    'h1', '[data-testid="hero__pageTitle"]',
+    '[data-testid="birth-and-death-birthdate"]',
+    '[data-testid="birth-and-death-deathdate"]',
+    '[data-testid="title-cast-item"]', '[data-testid="name-credits-list-item"]',
+    'div.ipc-metadata-list-summary-item__cc', '.cast_list',
+    'script[type="application/ld+json"]'
+  ].join(',');
+  var ownedSelector = '.ageSpan,.imdb-age-film,#imdb-age-settings,#imdb-age-style';
+
+  function isOwned(node) {
+    var element = node.nodeType === 1 ? node : node.parentElement;
+    return !!(element && element.closest(ownedSelector));
+  }
+
+  function relevantMutations(records) {
+    return records.some(function (record) {
+      if (isOwned(record.target)) return false;
+      var changed = Array.from(record.addedNodes).concat(Array.from(record.removedNodes));
+      if (changed.length && changed.every(isOwned)) return false;
+      var target = record.target.nodeType === 1 ? record.target : record.target.parentElement;
+      if (target && target.closest(relevantSelector)) return true;
+      return changed.some(function (node) {
+        return node.nodeType === 1 && !isOwned(node) &&
+          (node.matches(relevantSelector) || node.querySelector(relevantSelector));
+      });
     });
   }
 
-  function hookHistory() {
-    function wrap(type) {
-      var orig = history[type];
-      if (typeof orig !== 'function') return;
-      history[type] = function () {
-        var ret = orig.apply(this, arguments);
-        queuePaint();
-        return ret;
-      };
-    }
-    wrap('pushState');
-    wrap('replaceState');
-    window.addEventListener('popstate', queuePaint);
+  function queuePaint() {
+    if (!pageReady || paintQueued) return;
+    paintQueued = true;
+    setTimeout(function () {
+      paintQueued = false;
+      paint();
+    }, 250);
   }
+
 
   function start() {
     if (!document.body) {
       document.addEventListener('DOMContentLoaded', start, { once: true });
       return;
     }
-    paint();
-    new MutationObserver(queuePaint).observe(document.body, { childList: true, subtree: true });
-    hookHistory();
+    queuePaint();
+    new MutationObserver(function (records) {
+      if (relevantMutations(records)) queuePaint();
+    }).observe(document.body, { childList: true, subtree: true });
+    window.addEventListener('load', function () {
+      pageReady = true;
+      queuePaint();
+    }, { once: true });
+    // Observe route changes without replacing functions owned by IMDb's router.
+    window.addEventListener('popstate', queuePaint);
+    if (window.navigation) window.navigation.addEventListener('navigatesuccess', queuePaint);
     document.addEventListener('visibilitychange', function () {
-      if (!document.hidden) paint();
+      if (!document.hidden) queuePaint();
     });
-    window.addEventListener('pageshow', paint);
+    window.addEventListener('pageshow', queuePaint);
   }
 
   start();
