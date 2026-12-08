@@ -2,12 +2,10 @@
 // @name          IMDb Person Ages
 // @description   Automatically show cast ages at release using saved birth dates. Fetch missing dates in batches and keep them in this browser.
 // @namespace     http://www.stewarts.org.uk
-// @version       2.12
+// @version       2.13
 // @license       GPL-3.0-or-later
 // @match         https://*.imdb.com/name/*
 // @match         https://*.imdb.com/title/*
-// @match         http://*.imdb.com/name/*
-// @match         http://*.imdb.com/title/*
 // @grant         none
 // @inject-into   page
 // @noframes
@@ -15,9 +13,7 @@
 // ==/UserScript==
 //
 // Combines IMDBAge by Thomas Stewart
-// https://greasyfork.org/scripts/2798-imdbage
 // with IMDb Actor Age page behavior
-// https://greasyfork.org/scripts/388182-imdb-actor-age-imdbage
 // Both GPL-3.0-or-later. Title pages request missing public birth dates directly
 // in batches. No person pages, background tabs, or frames are opened.
 
@@ -505,7 +501,7 @@
     }
     if (!yearText) return;
     var released = releaseDate(yearText) || yearText;
-    var rows = document.querySelectorAll("[data-testid='title-cast-item'], .cast_list tr.odd, .cast_list tr.even");
+    var rows = document.querySelectorAll("[data-testid='title-cast-item']");
     autoLoadTitleBirths(rows);
     var births = loadBirths();
     for (var i = 0; i < rows.length; i++) {
@@ -518,11 +514,7 @@
       if (!birth) continue;
       var note = makeAgeSpan(birth, released);
       if (!note) continue;
-      if (actor && actor.parentNode) actor.after(note);
-      else {
-        var links = rows[i].querySelectorAll('td > a, div > a');
-        if (links[1]) links[1].after(note);
-      }
+      actor.after(note);
     }
   }
 
@@ -567,7 +559,7 @@
     '[data-testid="birth-and-death-birthdate"]',
     '[data-testid="birth-and-death-deathdate"]',
     '[data-testid="title-cast-item"]', '[data-testid="name-credits-list-item"]',
-    'div.ipc-metadata-list-summary-item__cc', '.cast_list',
+    'div.ipc-metadata-list-summary-item__cc',
     'script[type="application/ld+json"]'
   ].join(',');
   var ownedSelector = '.ageSpan,.imdb-age-film,#imdb-age-settings,#imdb-age-style';
